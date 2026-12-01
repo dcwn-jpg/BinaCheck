@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import SiteRequestTab from "@/components/SiteRequestTab";
+import SiteOrderTab from "@/components/SiteOrderTab";
 import DoCheckTab from "@/components/DoCheckTab";
 
 type TabId = "site-request" | "do-check";
@@ -54,7 +54,7 @@ export default function Home() {
       </nav>
 
       <main className="flex-1 px-4 py-4">
-        {activeTab === "site-request" ? <SiteRequestTab /> : <DoCheckTab />}
+        {activeTab === "site-request" ? <SiteOrderTab /> : <DoCheckTab />}
       </main>
 
       <footer className="px-4 py-3 text-[11px] text-slate-500 border-t border-slate-200">
