@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import type OpenAI from "openai";
-import { parseOrderRequestSchema, parsedOrderSchema } from "@/lib/schemas";
+import { parseOrderRequestSchema, parsedOrderSchema, type ParsedOrder } from "@/lib/schemas";
 import { getIlmuClient, requireModel, CHAT_MODEL_ENV, VISION_MODEL_ENV } from "@/lib/ilmu";
 export const runtime = "nodejs";
 
@@ -105,7 +105,7 @@ The supplier prefers to be addressed in ${supplierLanguage ?? "Bahasa Melayu"} â
           { status: 502 },
         );
       }
-      order = orderResult.data;
+      order = stripPii(orderResult.data);
     }
 
     return Response.json({ order, toolCalls, model });
@@ -126,4 +126,42 @@ function extractJson(content: string): unknown {
   } catch {
     return raw;
   }
+}
+
+// ---------- Zero-PII guardrail (defense-in-depth on top of the prompt) ----------
+
+const PHONE_RE = /(?:\+?6?01\d[-\s]?\d{3,4}[-\s]?\d{4})|(?:\+?6?0\d{2,}[-\s]?\d{5,})|\b\d{3}[-\s]\d{4}\s?\d{4}\b/g;
+const NRIC_RE = /\b\d{6}[-\s]?\d{2}[-\s]?\d{4}\b/g;
+const BANK_RE = /\b(?:\d{3}[-\s]?\d{5,}|\d{9,}|\d{5}[-\s]?\d{9,})\b/g;
+/** Redact phone numbers, IC (NRIC), and bank account numbers in-place. */
+function scrubText(value: string): string {
+  return value
+    .replace(PHONE_RE, "[phone removed]")
+    .replace(NRIC_RE, "[IC removed]")
+    .replace(BANK_RE, "[account removed]");
+}
+
+function scrubItem(item: ParsedOrder["items"][number]): ParsedOrder["items"][number] {
+  const next = { ...item };
+  next.item_standard_en = scrubText(next.item_standard_en);
+  next.item_contractor_lang = scrubText(next.item_contractor_lang);
+  next.item_supplier_lang = scrubText(next.item_supplier_lang);
+  next.spec_size = scrubText(next.spec_size);
+  if (next.usage_note !== null) next.usage_note = scrubText(next.usage_note);
+  return next;
+}
+
+/**
+ * The system prompt already forbids PII, but never trust the model with
+ * privacy: regex-strip phone/IC/bank numbers from every free-text field
+ * of the parsed order before it leaves the server.
+ */
+function stripPii(order: ParsedOrder): ParsedOrder {
+  return {
+    ...order,
+    site_location: order.site_location === null ? null : scrubText(order.site_location),
+    general_notes: order.general_notes.map(scrubText),
+    items: order.items.map(scrubItem),
+    whatsapp_supplier_msg: scrubText(order.whatsapp_supplier_msg),
+  };
 }

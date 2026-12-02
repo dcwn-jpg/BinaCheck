@@ -100,17 +100,17 @@ export default function SiteOrderTab() {
   }
 
   function handleImage(file: File) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result);
-      // "data:image/jpeg;base64,XXXX" -> mimeType + raw base64
-      const match = dataUrl.match(/^data:(.+?);base64,(.*)$/);
-      if (match) {
-        setImageMimeType(match[1]);
-        setImageBase64(match[2]);
-      }
-    };
-    reader.readAsDataURL(file);
+    compressImage(file)
+      .then((result) => {
+        if (result) {
+          setImageMimeType(result.mimeType);
+          setImageBase64(result.base64);
+        }
+      })
+      .catch(() => {
+        // Unreadable/unsupported image — keep the form as-is.
+        setError("Could not read that image file.");
+      });
   }
 
   function findPreset(): SamplePreset | undefined {
@@ -191,8 +191,12 @@ export default function SiteOrderTab() {
   function updateItem(id: string, patch: Partial<EditableItem>) {
     setItems((prev) => {
       const next = prev.map((it) => (it.id === id ? { ...it, ...patch } : it));
-      if (patch.quantity !== undefined || patch.unit !== undefined) {
-        setWhatsappMsg((msg) => syncQuantitiesInMessage(msg, next, isMsgEdited, order));
+      if (
+        patch.quantity !== undefined
+        || patch.unit !== undefined
+        || patch.spec_size !== undefined
+      ) {
+        setWhatsappMsg((msg) => syncQuantitiesInMessage(msg, next, isMsgEdited, order, supplierLanguage));
       }
       return next;
     });
@@ -591,8 +595,47 @@ export default function SiteOrderTab() {
   );
 }
 
-function SourceBadge({ source }: { source: OrderSource | null }) {
-  if (!source) return null;
+/**
+ * Downscale an uploaded site photo to at most MAX_IMAGE_WIDTH px wide and
+ * re-encode as JPEG (quality 0.8) before base64 upload, so handwritten
+ * notes stay legible while the payload (and Vision tokens) stay small.
+ * Returns null for images the browser cannot decode.
+ */
+const MAX_IMAGE_WIDTH = 1024;
+const IMAGE_JPEG_QUALITY = 0.8;
+
+async function compressImage(
+  file: File,
+): Promise<{ base64: string; mimeType: string } | null> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement | null>((resolve) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => resolve(null);
+    el.src = dataUrl;
+  });
+  if (!img) return null;
+
+  const scale = Math.min(1, MAX_IMAGE_WIDTH / img.naturalWidth);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+  const compressed = canvas.toDataURL("image/jpeg", IMAGE_JPEG_QUALITY);
+  const match = compressed.match(/^data:(.+?);base64,(.*)$/);
+  return match ? { mimeType: match[1], base64: match[2] } : null;
+}
+
+function SourceBadge({ source }: { source: OrderSource | null }) {  if (!source) return null;
   if (source === "preset") {
     return (
       <span className="text-[11px] font-black text-emerald-900 bg-emerald-400 rounded-full px-2.5 py-1">
@@ -629,29 +672,35 @@ function formatToolArguments(args: string): string {
 }
 
 /**
- * Keep the WhatsApp preview in sync with inline item edits so the wa.me link
- * never sends stale numbers.
+ * Keep the WhatsApp preview in sync with inline item edits (quantity,
+ * unit, spec) so the wa.me link never sends stale values.
  *
- * - Unedited message: regenerate deterministically from the full order state
- *   (site, date, items, notes) via formatWhatsappOrderMessage.
- * - User-edited message: surgically replace the trailing "- <qty> <unit>" on
- *   the line whose numbered prefix (e.g. "3. " / "3) ") matches the item's
- *   index, preserving all other hand edits.
+ * - Unedited message: regenerate deterministically from the full order
+ *   state (site, date, items, notes, header language) via
+ *   formatWhatsappOrderMessage.
+ * - User-edited message: surgically replace the trailing
+ *   "<spec part> — <qty> <unit>" on the line whose numbered prefix
+ *   (e.g. "3. " / "3) ") matches the item's index, preserving all other
+ *   hand edits.
  */
 function syncQuantitiesInMessage(
   msg: string,
   items: EditableItem[],
   isMsgEdited: boolean,
   order: ParsedOrder | null,
+  supplierLanguage: string,
 ): string {
   if (order) {
-    const regenerated = formatWhatsappOrderMessage({
-      ...order,
-      items: items.map(({ id, ...item }) => {
-        void id;
-        return item;
-      }),
-    });
+    const regenerated = formatWhatsappOrderMessage(
+      {
+        ...order,
+        items: items.map(({ id, ...item }) => {
+          void id;
+          return item;
+        }),
+      },
+      supplierLanguage,
+    );
     if (!isMsgEdited) return regenerated;
     return replaceNumberedLines(msg, items);
   }

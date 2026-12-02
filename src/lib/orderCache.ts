@@ -98,40 +98,109 @@ export { CACHE_PREFIX };
 
 // ---------- Deterministic WhatsApp message builder ----------
 
+/** A ParsedOrder without the derived message itself. */
+export type OrderCore = Omit<ParsedOrder, "whatsapp_supplier_msg">;
+
+/**
+ * One numbered item line: "N. <supplier name> (<spec>) — <qty> <unit>".
+ * Compound specs split on commas; tokens the display name already
+ * carries are dropped, and the suffix is omitted entirely when empty.
+ */
+export function formatOrderItemLine(item: OrderItem, idx: number): string {
+  const displayName = item.item_supplier_lang.trim();
+  const displayLower = displayName.toLowerCase();
+  const specParts = item.spec_size
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part && !displayLower.includes(part.toLowerCase()));
+  const specPart = specParts.length > 0 ? ` (${specParts.join(", ")})` : "";
+  return `${idx + 1}. ${displayName}${specPart} — ${item.quantity ?? 0} ${item.unit}`;
+}
+
 /**
  * Build the supplier WhatsApp message directly from a ParsedOrder.
- * Structure: header line (site + date), numbered item lines with usage
- * notes indented underneath, general notes, then a clean "Thank you." close.
- * Language-agnostic: item wording comes from item_supplier_lang as-is.
+ * Layout: "Hi, order (untuk tapak) ..." header, numbered item lines,
+ * general notes once at the bottom (an item's usage_note prints inline
+ * only when not already covered by a general note — never duplicated),
+ * then a clean "Thank you." close.
+ * Header language: Bahasa Melayu only for BM suppliers; English wording
+ * otherwise (including "Mandarin & English").
  */
-export function formatWhatsappOrderMessage(order: ParsedOrder): string {
+export function formatWhatsappOrderMessage(
+  order: OrderCore,
+  supplierLang?: string,
+): string {
+  const isBmSupplier = supplierLang === undefined
+    ? orderHeaderIsBm(order)
+    : supplierLang.trim().toLowerCase() === "bahasa melayu";
+
   const lines: string[] = [];
 
   const site = order.site_location?.trim();
   const date = order.order_date?.trim();
   const headerParts: string[] = [];
-  if (site) headerParts.push(`tapak ${site}`);
+  if (site) headerParts.push(isBmSupplier ? `tapak ${site}` : site);
   if (date) headerParts.push(date);
   if (headerParts.length > 0) {
-    lines.push(`Order untuk ${headerParts.join(", ")}:`);
+    lines.push(`Hi, order ${isBmSupplier ? "untuk " : "for "}${headerParts.join(", ")}:`);
   }
 
+  const generalNotes = order.general_notes
+    .map((note) => note.trim())
+    .filter(Boolean);
+
   order.items.forEach((item, idx) => {
-    lines.push(`${idx + 1}. ${item.item_supplier_lang} - ${item.quantity ?? 0} ${item.unit}`);
-    if (item.usage_note) {
-      lines.push(`   (${item.usage_note})`);
+    lines.push(formatOrderItemLine(item, idx));
+    const usageNote = item.usage_note?.trim();
+    if (usageNote && !isCoveredByGeneralNotes(usageNote, generalNotes)) {
+      lines.push(`   (${usageNote})`);
     }
   });
 
-  for (const note of order.general_notes) {
-    if (note.trim()) lines.push(note.trim());
+  for (const note of generalNotes) {
+    lines.push(note);
   }
 
   lines.push("Thank you.");
   return lines.join("\n");
 }
 
+/**
+ * No-supplierLang fallback: treat Bahasa Melayu supplier wording as BM,
+ * everything else as English. Uses BM give-aways in the site location,
+ * order date, and item wording.
+ */
+function orderHeaderIsBm(order: OrderCore): boolean {
+  const sample = [
+    order.site_location ?? "",
+    order.order_date ?? "",
+    ...order.items.map((item) => item.item_supplier_lang),
+  ].join(" ");
+  return /\b(tapak|untuk|esok|pagi|batang|biji|beg|bag|lori|simen)\b/i.test(sample);
+}
+
+/**
+ * True when the general notes already convey an item's usage note
+ * (case-insensitive substring either way, ignoring punctuation).
+ */
+function isCoveredByGeneralNotes(usageNote: string, generalNotes: string[]): boolean {
+  const normalize = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const usage = normalize(usageNote);
+  if (!usage) return true;
+  return generalNotes.some((note) => {
+    const normalized = normalize(note);
+    return normalized.includes(usage) || usage.includes(normalized);
+  });
+}
+
 // ---------- Pre-verified sample presets (0 tokens) ----------
+
+function buildPresetOrder(
+  order: OrderCore,
+  supplierLang: SamplePreset["supplierLanguage"],
+): ParsedOrder {
+  return { ...order, whatsapp_supplier_msg: formatWhatsappOrderMessage(order, supplierLang) };
+}
 
 export const SAMPLE_PRESETS: SamplePreset[] = [
   {
@@ -142,53 +211,49 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
       "Boss, Rahman kata 12mm rod 20 batang, 2 inci PVC elbow 10 biji, tambah simen 15 bag hantar tapak Puchong esok pagi",
     contractorLanguage: "Bahasa Melayu",
     supplierLanguage: "Bahasa Melayu",
-    order: {
-      detected_languages: ["Bahasa Melayu", "English"],
-      site_location: "Tapak Puchong",
-      order_date: "esok pagi",
-      general_notes: [
-        "Hantar ke tapak Puchong esok pagi — confirm delivery slot dengan store sebelum hantar.",
-      ],
-      items: [
-        {
-          item_standard_en: "Rebar 12mm (deformed bar)",
-          item_contractor_lang: "12mm rod 20 batang",
-          item_supplier_lang: "Besi 12mm (rebar) 20 batang",
-          spec_size: "12mm dia",
-          quantity: 20,
-          unit: "batang",
-          usage_note: null,
-          ambiguity_warning: null,
-        },
-        {
-          item_standard_en: "PVC Elbow 2-inch",
-          item_contractor_lang: "2 inci PVC elbow 10 biji",
-          item_supplier_lang: "PVC elbow 2 inci x 10 biji",
-          spec_size: "2 inch (DN50)",
-          quantity: 10,
-          unit: "biji",
-          usage_note: null,
-          ambiguity_warning: null,
-        },
-        {
-          item_standard_en: "Cement 50kg bag",
-          item_contractor_lang: "simen 15 bag",
-          item_supplier_lang: "Simen 50kg x 15 beg",
-          spec_size: "50kg",
-          quantity: 15,
-          unit: "bag",
-          usage_note: null,
-          ambiguity_warning: null,
-        },
-      ],
-      whatsapp_supplier_msg: `Assalamualaikum, nak order bahan untuk tapak Puchong, hantar esok pagi:
-
-1. Besi 12mm (rebar) — 20 batang
-2. PVC elbow 2 inci — 10 biji
-3. Simen 50kg — 15 bag
-
-TQ.`,
-    },
+    order: buildPresetOrder(
+      {
+        detected_languages: ["Bahasa Melayu", "English"],
+        site_location: "Puchong",
+        order_date: "esok pagi",
+        general_notes: [
+          "Hantar ke tapak Puchong esok pagi — confirm delivery slot dengan store sebelum hantar.",
+        ],
+        items: [
+          {
+            item_standard_en: "Rebar 12mm (deformed bar)",
+            item_contractor_lang: "12mm rod 20 batang",
+            item_supplier_lang: "Besi 12mm (rebar)",
+            spec_size: "12mm dia",
+            quantity: 20,
+            unit: "batang",
+            usage_note: null,
+            ambiguity_warning: null,
+          },
+          {
+            item_standard_en: "PVC Elbow 2-inch",
+            item_contractor_lang: "2 inci PVC elbow 10 biji",
+            item_supplier_lang: "PVC elbow",
+            spec_size: "2 inch (DN50)",
+            quantity: 10,
+            unit: "biji",
+            usage_note: null,
+            ambiguity_warning: null,
+          },
+          {
+            item_standard_en: "Cement 50kg bag",
+            item_contractor_lang: "simen 15 bag",
+            item_supplier_lang: "Simen",
+            spec_size: "50kg",
+            quantity: 15,
+            unit: "bag",
+            usage_note: null,
+            ambiguity_warning: null,
+          },
+        ],
+      },
+      "Bahasa Melayu",
+    ),
   },
   {
     id: "sample-2-pcc-equipment",
@@ -203,67 +268,59 @@ For Demolition Hammer 1600W EDH1630(30mm Hex Shank) Use.
 Item No. 4 For Casting Capping Beam Use.`,
     contractorLanguage: "English",
     supplierLanguage: "English",
-    order: {
-      detected_languages: ["English"],
-      site_location: "Tip Kajang",
-      order_date: "30/11/26 (Monday)",
-      general_notes: [
-        "For Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use — all chisels must be 30mm Hex Shank compatible.",
-        "Item No. 4 (PCC Cement 50KG) is for casting capping beam use.",
-      ],
-      items: [
-        {
-          item_standard_en: "Pointed Chisel Hex 30x400mm",
-          item_contractor_lang: "Pointed Chisel Hex 30X400mm - 3 Nos",
-          item_supplier_lang: "Pointed Chisel Hex Shank 30mm x 400mm (EDH1630)",
-          spec_size: "30X400mm",
-          quantity: 3,
-          unit: "Nos",
-          usage_note: "For Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use",
-          ambiguity_warning: null,
-        },
-        {
-          item_standard_en: "Long Flat Chisel Hex 30x400x36mm",
-          item_contractor_lang: "Long Flat Chisel Hex 30X400mmX36mm(Width) - 2 Nos",
-          item_supplier_lang: "Flat Chisel Hex Shank 30mm x 400mm x 36mm width (EDH1630)",
-          spec_size: "30X400mmX36mm(Width)",
-          quantity: 2,
-          unit: "Nos",
-          usage_note: "For Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use",
-          ambiguity_warning: null,
-        },
-        {
-          item_standard_en: "Long Wide Flat Chisel 30x310x75mm",
-          item_contractor_lang: "Long Wide Flat Chisel 30X310mmX75mm(Width) - 2 Nos",
-          item_supplier_lang: "Wide Flat Chisel Hex Shank 30mm x 310mm x 75mm width (EDH1630)",
-          spec_size: "30X310mmX75mm(Width)",
-          quantity: 2,
-          unit: "Nos",
-          usage_note: "For Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use",
-          ambiguity_warning: null,
-        },
-        {
-          item_standard_en: "PCC Cement 50KG (40bags/Plt)",
-          item_supplier_lang: "PCC Cement 50KG — 40 bags per pallet (PCC, NOT OPC)",
-          item_contractor_lang: "PCC Cement 50KG (40bags/Plt) - 1 Plts",
-          spec_size: "50KG, 40bags/Plt",
-          quantity: 1,
-          unit: "Plts",
-          usage_note: "Item No. 4 for casting capping beam use",
-          ambiguity_warning: null,
-        },
-      ],
-      whatsapp_supplier_msg: `Hi, order for Tip Kajang, 30/11/26 (Monday):
-
-1. Pointed Chisel Hex 30X400mm — 3 Nos
-2. Long Flat Chisel Hex 30X400mmX36mm(Width) — 2 Nos
-3. Long Wide Flat Chisel 30X310mmX75mm(Width) — 2 Nos
-4. PCC Cement 50KG (40bags/Plt) — 1 Plts
-
-All chisels for Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use.
-Item No. 4 PCC Cement for casting capping beam use. Kindly supply PCC Cement only (NOT OPC).
-
-Thank you.`,
-    },
+    order: buildPresetOrder(
+      {
+        detected_languages: ["English"],
+        site_location: "Tip Kajang",
+        order_date: "30/11/26 (Monday)",
+        general_notes: [
+          "All chisels are for Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use — 30mm Hex Shank compatible only.",
+          "Item No. 4 (PCC Cement) is for casting capping beam use — supply PCC only, NOT OPC.",
+        ],
+        items: [
+          {
+            item_standard_en: "Pointed Chisel Hex 30x400mm",
+            item_contractor_lang: "Pointed Chisel Hex 30X400mm - 3 Nos",
+            item_supplier_lang: "Pointed Chisel Hex",
+            spec_size: "30X400mm",
+            quantity: 3,
+            unit: "Nos",
+            usage_note: "For Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use",
+            ambiguity_warning: null,
+          },
+          {
+            item_standard_en: "Long Flat Chisel Hex 30x400x36mm",
+            item_contractor_lang: "Long Flat Chisel Hex 30X400mmX36mm(Width) - 2 Nos",
+            item_supplier_lang: "Long Flat Chisel Hex",
+            spec_size: "30X400mmX36mm(Width)",
+            quantity: 2,
+            unit: "Nos",
+            usage_note: "For Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use",
+            ambiguity_warning: null,
+          },
+          {
+            item_standard_en: "Long Wide Flat Chisel 30x310x75mm",
+            item_contractor_lang: "Long Wide Flat Chisel 30X310mmX75mm(Width) - 2 Nos",
+            item_supplier_lang: "Long Wide Flat Chisel",
+            spec_size: "30X310mmX75mm(Width)",
+            quantity: 2,
+            unit: "Nos",
+            usage_note: "For Demolition Hammer 1600W EDH1630 (30mm Hex Shank) use",
+            ambiguity_warning: null,
+          },
+          {
+            item_standard_en: "PCC Cement 50KG (40bags/Plt)",
+            item_supplier_lang: "PCC Cement 50KG (NOT OPC)",
+            item_contractor_lang: "PCC Cement 50KG (40bags/Plt) - 1 Plts",
+            spec_size: "50KG, 40bags/Plt",
+            quantity: 1,
+            unit: "Plts",
+            usage_note: "For casting capping beam use",
+            ambiguity_warning: null,
+          },
+        ],
+      },
+      "English",
+    ),
   },
 ];
