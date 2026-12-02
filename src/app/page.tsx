@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import SiteOrderTab from "@/components/SiteOrderTab";
-import DoCheckTab from "@/components/DoCheckTab";
+import DoReconcileTab from "@/components/DoReconcileTab";
 
 type TabId = "site-request" | "do-check";
 
@@ -54,7 +54,7 @@ export default function Home() {
       </nav>
 
       <main className="flex-1 px-4 py-4">
-        {activeTab === "site-request" ? <SiteOrderTab /> : <DoCheckTab />}
+        {activeTab === "site-request" ? <SiteOrderTab /> : <DoReconcileTab />}
       </main>
 
       <footer className="px-4 py-3 text-[11px] text-slate-500 border-t border-slate-200">

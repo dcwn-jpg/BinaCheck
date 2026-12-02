@@ -16,6 +16,10 @@ import {
 const CONTRACTOR_LANGUAGES = ["English", "Bahasa Melayu", "Mandarin", "Cantonese", "Bengali"] as const;
 const SUPPLIER_LANGUAGES = ["Mandarin & English", "Bahasa Melayu", "English"] as const;
 
+// Zero-token demo transcript of a typical Malaysian site voice note.
+const SAMPLE_VOICE_NOTE =
+  "Bos, tolong order besi Y12 dua puluh batang dengan simen lima belas beg hantar site Puchong pagi esok";
+
 type OrderSource = "preset" | "cached" | "live";
 
 interface ToolCallInfo {
@@ -48,7 +52,12 @@ export default function SiteOrderTab() {
   const [toolCalls, setToolCalls] = useState<ToolCallInfo[]>([]);
   const [whatsappMsg, setWhatsappMsg] = useState("");
   const [isMsgEdited, setIsMsgEdited] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [recording, setRecording] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const voiceFileInputRef = useRef<HTMLInputElement>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
 
   // Sweep away pre-v2 cached orders once, on first client mount.
   useEffect(() => {
@@ -111,6 +120,71 @@ export default function SiteOrderTab() {
         // Unreadable/unsupported image — keep the form as-is.
         setError("Could not read that image file.");
       });
+  }
+
+  /**
+   * Send an audio file to /api/transcribe and drop the transcript into the
+   * editable textarea ONLY — the human reviews and submits manually; audio
+   * never auto-triggers /api/parse-order.
+   */
+  async function transcribeAudio(file: File) {
+    setTranscribing(true);
+    setError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch("/api/transcribe", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? `Transcription failed (${res.status})`);
+        return;
+      }
+      if (typeof data.text !== "string" || !data.text.trim()) {
+        setError("Transcription returned no text — try recording again.");
+        return;
+      }
+      setText((prev) => (prev.trim() ? `${prev.trim()}\n${data.text.trim()}` : data.text.trim()));
+    } catch {
+      setError("Could not transcribe — is the dev server running?");
+    } finally {
+      setTranscribing(false);
+    }
+  }
+
+  function handleVoiceFile(file: File) {
+    void transcribeAudio(file);
+  }
+
+  async function toggleRecording() {
+    if (recording) {
+      mediaRecorderRef.current?.stop();
+      return;
+    }
+    if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setError("Mic recording is not supported in this browser.");
+      return;
+    }
+    setError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) recordedChunksRef.current.push(e.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        setRecording(false);
+        const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        if (blob.size === 0) return;
+        void transcribeAudio(new File([blob], "voice-note.webm", { type: blob.type }));
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+    } catch {
+      setError("Mic permission denied or unavailable.");
+    }
   }
 
   function findPreset(): SamplePreset | undefined {
@@ -205,6 +279,39 @@ export default function SiteOrderTab() {
   const hasWarnings =
     items.some((item) => item.ambiguity_warning) || toolCalls.length > 0;
 
+  /**
+   * Client-side Excel PO export (SheetJS, 0 tokens): metadata rows followed
+   * by a table of the reviewed items, reflecting any inline edits.
+   */
+  async function downloadExcelPo() {
+    const XLSX = await import("xlsx");
+    const rows: (string | number)[][] = [
+      ["Site Location", siteLocation || "Not stated"],
+      ["Order Date", orderDate || "Not stated"],
+      ["General Notes", generalNotes.join(" ; ") || "—"],
+      [],
+      ["No.", "Standard Spec (EN)", "Supplier Description", "Spec / Size", "Quantity", "Unit", "Usage Note"],
+    ];
+    items.forEach((item, i) => {
+      rows.push([
+        i + 1,
+        item.item_standard_en,
+        item.item_supplier_lang,
+        item.spec_size,
+        item.quantity ?? "",
+        item.unit,
+        item.usage_note ?? "",
+      ]);
+    });
+    const sheet = XLSX.utils.aoa_to_sheet(rows);
+    sheet["!cols"] = [
+      { wch: 5 }, { wch: 32 }, { wch: 32 }, { wch: 16 }, { wch: 10 }, { wch: 10 }, { wch: 28 },
+    ];
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, "PO");
+    XLSX.writeFile(workbook, `PO_${slugify(siteLocation || "site")}_${orderDate || new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
   const whatsappUrl = whatsappMsg.trim()
     ? `https://wa.me/?text=${encodeURIComponent(whatsappMsg)}`
     : null;
@@ -277,6 +384,56 @@ export default function SiteOrderTab() {
               <option key={lang} value={lang}>{lang}</option>
             ))}
           </select>
+        </div>
+      </div>
+
+      {/* ---------- Safe voice input bar ---------- */}
+      <div className="mb-2 rounded-xl border-2 border-slate-300 bg-slate-100 px-3 py-2">
+        <p className="text-[11px] font-extrabold uppercase tracking-wide text-slate-500 mb-1.5">
+          🎤 Voice Note (transcript lands in the text box for review — nothing auto-submits)
+        </p>
+        <input
+          ref={voiceFileInputRef}
+          type="file"
+          accept=".ogg,.oga,.m4a,audio/*"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) handleVoiceFile(file);
+            if (voiceFileInputRef.current) voiceFileInputRef.current.value = "";
+          }}
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => voiceFileInputRef.current?.click()}
+            disabled={transcribing}
+            className="px-3 py-2 rounded-xl bg-white text-slate-900 font-bold text-xs border-2 border-slate-400 shadow active:translate-y-px disabled:opacity-50"
+          >
+            🎙 Upload Voice Note (.ogg/.m4a)
+          </button>
+          <button
+            type="button"
+            onClick={() => void toggleRecording()}
+            disabled={transcribing}
+            className={`px-3 py-2 rounded-xl font-bold text-xs shadow active:translate-y-px border-2 disabled:opacity-50 ${
+              recording
+                ? "bg-red-600 text-white border-red-700"
+                : "bg-white text-slate-900 border-slate-400"
+            }`}
+          >
+            {recording ? "⏹ Stop Mic & Transcribe" : "🎙 Record Mic"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setText(SAMPLE_VOICE_NOTE)}
+            className="px-3 py-2 rounded-xl bg-amber-400 text-slate-900 font-bold text-xs border-2 border-amber-600 shadow active:translate-y-px"
+          >
+            📝 Sample Voice Note (0 Tokens)
+          </button>
+          {transcribing && (
+            <span className="text-xs font-bold text-slate-600">⏳ Transcribing…</span>
+          )}
         </div>
       </div>
 
@@ -587,6 +744,14 @@ export default function SiteOrderTab() {
                   📲 Send Verified Order via WhatsApp (1 tap)
                 </a>
               )}
+              <button
+                type="button"
+                onClick={() => void downloadExcelPo()}
+                disabled={items.length === 0}
+                className="mt-2 w-full text-center px-4 py-2.5 rounded-xl bg-emerald-700 text-white font-bold text-sm shadow active:translate-y-px disabled:opacity-50"
+              >
+                📊 Download Excel PO (.xlsx)
+              </button>
             </div>
           </div>
         </div>
@@ -705,6 +870,11 @@ function syncQuantitiesInMessage(
     return replaceNumberedLines(msg, items);
   }
   return isMsgEdited ? replaceNumberedLines(msg, items) : msg;
+}
+
+/** Filesystem-safe fragment for the Excel PO filename. */
+function slugify(value: string): string {
+  return value.trim().replace(/[^\w]+/g, "-").replace(/^[-_]+|[-_]+$/g, "") || "site";
 }
 
 /**

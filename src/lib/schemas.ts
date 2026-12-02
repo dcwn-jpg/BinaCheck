@@ -44,51 +44,36 @@ export const parsedOrderSchema = z.object({
 export type ParsedOrder = z.infer<typeof parsedOrderSchema>;
 export type ParsedOrderItem = z.infer<typeof parsedOrderItemSchema>;
 
-// ---------- Transcription ----------
-
-export const transcribeRequestSchema = z.object({
-  // Base64-encoded audio, stub for now
-  audioBase64: z.string().min(1, "audioBase64 is required"),
-  mimeType: z.string().optional(),
-});
-
 // ---------- Tab 2: Excel vs Paper DO Check ----------
 
-export const excelDoRowSchema = z.object({
-  poNumber: z.string(),
-  supplier: z.string(),
-  itemCode: z.string().optional(),
-  description: z.string(),
-  quantity: z.number(),
-  unit: z.string().optional(),
-  unitPrice: z.number().optional(),
-  doNumber: z.string().optional(),
-  deliveryDate: z.string().optional(),
+export const reconcileIssueTypeSchema = z.enum([
+  "SHORT_DELIVERY",
+  "WRONG_SPEC",
+  "EXTRA_ITEM",
+  "PRICE_DIFF",
+]);
+
+export const reconcileMatchedItemSchema = z.object({
+  item: z.string(),
+  qty: z.string(),
 });
 
-export const reconcileDoRequestSchema = z.object({
-  excelRows: z.array(excelDoRowSchema).min(1, "At least one Excel DO row is required"),
-  paperDoText: z
-    .string()
-    .min(1, "Paper DO text is required")
-    .max(20_000, "Paper DO text is too long"),
-});
-
-export const reconcileDoRowResultSchema = z.object({
-  poNumber: z.string(),
-  description: z.string(),
-  excelQuantity: z.number(),
-  paperQuantity: z.number().nullable(),
-  status: z.enum(["match", "mismatch", "missing_on_paper", "not_in_excel"]),
-  discrepancy: z.string().optional(),
+export const reconcileDiscrepancySchema = z.object({
+  item: z.string(),
+  excel_spec_qty: z.string().nullable(),
+  paper_spec_qty: z.string().nullable(),
+  issue_type: reconcileIssueTypeSchema,
+  note: z.string(),
 });
 
 export const reconcileDoResponseSchema = z.object({
-  matchedCount: z.number(),
-  mismatchCount: z.number(),
-  missingCount: z.number(),
-  results: z.array(reconcileDoRowResultSchema),
+  summary: z.string(),
+  matched_items: z.array(reconcileMatchedItemSchema),
+  discrepancies: z.array(reconcileDiscrepancySchema),
+  dispute_whatsapp_msg: z.string(),
 });
 
-export type ExcelDoRow = z.infer<typeof excelDoRowSchema>;
+export type ReconcileIssueType = z.infer<typeof reconcileIssueTypeSchema>;
+export type ReconcileMatchedItem = z.infer<typeof reconcileMatchedItemSchema>;
+export type ReconcileDiscrepancy = z.infer<typeof reconcileDiscrepancySchema>;
 export type ReconcileDoResponse = z.infer<typeof reconcileDoResponseSchema>;
